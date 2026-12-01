@@ -1,5 +1,6 @@
 pub mod abs;
 pub mod bus;
+pub mod device;
 pub mod event;
 pub mod interceptor;
 pub mod key;

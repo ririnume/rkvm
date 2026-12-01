@@ -5,6 +5,7 @@ pub use caps::{AbsCaps, KeyCaps, PropertyCaps, RelCaps, Repeat};
 use crate::abs::{AbsAxis, AbsEvent, ToolType};
 use crate::bus::BusType;
 use crate::convert::Convert;
+use crate::device::DeviceSpec;
 use crate::evdev::Evdev;
 use crate::event::Event;
 use crate::glue;
@@ -109,22 +110,19 @@ impl Interceptor {
     }
 
     pub fn name(&self) -> &CStr {
-        let name = unsafe { glue::libevdev_get_name(self.evdev.as_ptr()) };
-        let name = unsafe { CStr::from_ptr(name) };
-
-        name
+        self.evdev.name()
     }
 
     pub fn vendor(&self) -> u16 {
-        unsafe { glue::libevdev_get_id_vendor(self.evdev.as_ptr()) as _ }
+        self.evdev.vendor()
     }
 
     pub fn product(&self) -> u16 {
-        unsafe { glue::libevdev_get_id_product(self.evdev.as_ptr()) as _ }
+        self.evdev.product()
     }
 
     pub fn version(&self) -> u16 {
-        unsafe { glue::libevdev_get_id_version(self.evdev.as_ptr()) as _ }
+        self.evdev.version()
     }
 
     pub fn bus_type(&self) -> BusType {
@@ -190,9 +188,21 @@ impl Interceptor {
         }
     }
 
-    #[tracing::instrument(skip(registry))]
-    pub(crate) async fn open(path: &Path, registry: &Registry) -> Result<Self, OpenError> {
+    #[tracing::instrument(skip(registry, device_allowlist))]
+    pub(crate) async fn open(
+        path: &Path,
+        registry: &Registry,
+        device_allowlist: &[DeviceSpec],
+    ) -> Result<Self, OpenError> {
         let evdev = Evdev::open(path).await?;
+
+        if !device_allowlist.is_empty()
+            && !device_allowlist
+                .iter()
+                .any(|spec| spec.matches(evdev.name(), evdev.vendor(), evdev.product()))
+        {
+            return Err(OpenError::NotMatchingAllowlist);
+        }
 
         // Reject the device before creating a clone of it, so that we don't have to destroy one.
         let bus_type = unsafe { glue::libevdev_get_id_bustype(evdev.as_ptr()) } as u16;
@@ -293,6 +303,8 @@ unsafe impl Send for Interceptor {}
 pub(crate) enum OpenError {
     #[error("Not appliable")]
     NotAppliable,
+    #[error("Device doesn't match allowlist")]
+    NotMatchingAllowlist,
     #[error("Unknown bus type {0:#x}")]
     BusType(u16),
     #[error(transparent)]

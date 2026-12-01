@@ -1,0 +1,13 @@
+listen = "0.0.0.0:5258"
+switch-keys = ["left-alt", "left-ctrl"]
+certificate = "/etc/rkvm/certificate.pem"
+key = "/etc/rkvm/key.pem"
+password = "123456789"
+
+[[device-allowlist]]
+name = "device name"
+vendor-id = 123
+product-id = 456
+
+[[device-allowlist]]
+vendor-id = 7
