@@ -30,7 +30,6 @@ pub struct Interceptor {
     // The state of `read` is stored here to make it cancel safe.
     events: VecDeque<Event>,
     writing: Option<(u16, u16, i32)>,
-    dropped: bool,
 
     _reader_handle: Handle,
     _writer_handle: Handle,
@@ -48,51 +47,15 @@ impl Interceptor {
 
         while !matches!(self.events.back(), Some(Event::Sync(SyncEvent::All))) {
             let (r#type, code, value) = self.read_raw().await?;
-            let event = match r#type as _ {
-                glue::EV_REL if !self.dropped => {
-                    RelAxis::from_raw(code).map(|axis| Event::Rel(RelEvent { axis, value }))
-                }
-                glue::EV_ABS if !self.dropped => match code as _ {
-                    glue::ABS_MT_TOOL_TYPE => {
-                        ToolType::from_raw(value).map(|value| AbsEvent::MtToolType { value })
-                    }
-                    _ => AbsAxis::from_raw(code).map(|axis| AbsEvent::Axis { axis, value }),
-                }
-                .map(Event::Abs),
-                glue::EV_KEY if !self.dropped && (value == 0 || value == 1) => Key::from_raw(code)
-                    .map(|key| {
-                        Event::Key(KeyEvent {
-                            key,
-                            down: value == 1,
-                        })
-                    }),
-                glue::EV_SYN => match code as _ {
-                    glue::SYN_REPORT => {
-                        if self.dropped {
-                            self.dropped = false;
-                            continue;
-                        }
 
-                        Some(Event::Sync(SyncEvent::All))
-                    }
-                    glue::SYN_DROPPED => {
-                        tracing::warn!(
-                            "Dropped {} event{}",
-                            self.events.len(),
-                            if self.events.len() == 1 { "" } else { "s" }
-                        );
+            if r#type as u32 == glue::EV_SYN && code as u32 == glue::SYN_DROPPED {
+                tracing::warn!("Events dropped, resyncing device state");
 
-                        self.events.clear();
-                        self.dropped = true;
-                        continue;
-                    }
-                    glue::SYN_MT_REPORT if !self.dropped => Some(Event::Sync(SyncEvent::Mt)),
-                    _ => continue,
-                },
-                _ => None,
-            };
+                self.resync()?;
+                continue;
+            }
 
-            if let Some(event) = event {
+            if let Some(event) = Self::translate(r#type, code, value) {
                 self.events.push_back(event);
                 continue;
             }
@@ -103,6 +66,47 @@ impl Interceptor {
         }
 
         Ok(self.events.pop_front().unwrap())
+    }
+
+    fn translate(r#type: u16, code: u16, value: i32) -> Option<Event> {
+        match r#type as _ {
+            glue::EV_REL => {
+                RelAxis::from_raw(code).map(|axis| Event::Rel(RelEvent { axis, value }))
+            }
+            glue::EV_ABS => match code as _ {
+                glue::ABS_MT_TOOL_TYPE => {
+                    ToolType::from_raw(value).map(|value| AbsEvent::MtToolType { value })
+                }
+                _ => AbsAxis::from_raw(code).map(|axis| AbsEvent::Axis { axis, value }),
+            }
+            .map(Event::Abs),
+            glue::EV_KEY if value == 0 || value == 1 => Key::from_raw(code).map(|key| {
+                Event::Key(KeyEvent {
+                    key,
+                    down: value == 1,
+                })
+            }),
+            glue::EV_SYN => match code as _ {
+                glue::SYN_REPORT => Some(Event::Sync(SyncEvent::All)),
+                glue::SYN_MT_REPORT => Some(Event::Sync(SyncEvent::Mt)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn resync(&mut self) -> Result<(), Error> {
+        loop {
+            match self.next_event(glue::libevdev_read_flag_LIBEVDEV_READ_FLAG_SYNC) {
+                Ok((r#type, code, value)) => {
+                    if let Some(event) = Self::translate(r#type, code, value) {
+                        self.events.push_back(event);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub async fn write(&mut self, event: &Event) -> Result<(), Error> {
@@ -149,37 +153,37 @@ impl Interceptor {
         Repeat::new(self)
     }
 
+    fn next_event(&self, flag: u32) -> Result<(u16, u16, i32), Error> {
+        let mut event = MaybeUninit::uninit();
+        let ret =
+            unsafe { glue::libevdev_next_event(self.evdev.as_ptr(), flag, event.as_mut_ptr()) };
+
+        if ret < 0 {
+            // ENODEV means that the device got disconnected.
+            // However, ErrorKind doesn't have support for it yet,
+            // so translate to BrokenPipe here to not introduce
+            // platform specific code to rkvm-server.
+            let err = if ret == -libc::ENODEV {
+                Error::new(ErrorKind::BrokenPipe, "Device disconnected")
+            } else {
+                Error::from_raw_os_error(-ret)
+            };
+
+            return Err(err);
+        }
+
+        let event = unsafe { event.assume_init() };
+        Ok((event.type_, event.code, event.value))
+    }
+
     async fn read_raw(&mut self) -> Result<(u16, u16, i32), Error> {
         let file = self.evdev.file().unwrap();
 
         loop {
-            let result = file.readable().await?.try_io(|_| {
-                let mut event = MaybeUninit::uninit();
-                let ret = unsafe {
-                    glue::libevdev_next_event(
-                        self.evdev.as_ptr(),
-                        glue::libevdev_read_flag_LIBEVDEV_READ_FLAG_NORMAL,
-                        event.as_mut_ptr(),
-                    )
-                };
-
-                if ret < 0 {
-                    // ENODEV means that the device got disconnected.
-                    // However, ErrorKind doesn't have support for it yet,
-                    // so translate to BrokenPipe here to not introduce
-                    // platform specific code to rkvm-server.
-                    let err = if ret == -libc::ENODEV {
-                        Error::new(ErrorKind::BrokenPipe, "Device disconnected")
-                    } else {
-                        Error::from_raw_os_error(-ret)
-                    };
-
-                    return Err(err);
-                }
-
-                let event = unsafe { event.assume_init() };
-                Ok((event.type_, event.code, event.value))
-            });
+            let result = file
+                .readable()
+                .await?
+                .try_io(|_| self.next_event(glue::libevdev_read_flag_LIBEVDEV_READ_FLAG_NORMAL));
 
             match result {
                 Ok(result) => return result,
@@ -288,7 +292,6 @@ impl Interceptor {
             writer,
             bus_type,
             events: VecDeque::new(),
-            dropped: false,
             writing: None,
 
             _reader_handle: reader_handle,
@@ -309,4 +312,38 @@ pub(crate) enum OpenError {
     BusType(u16),
     #[error(transparent)]
     Io(#[from] Error),
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::key::Button;
+
+    #[test]
+    fn translate_maps_and_filters_events() {
+        assert!(matches!(
+            Interceptor::translate(glue::EV_REL as _, glue::REL_X as _, -3),
+            Some(Event::Rel(RelEvent {
+                axis: RelAxis::X,
+                value: -3
+            }))
+        ));
+
+        assert!(matches!(
+            Interceptor::translate(glue::EV_KEY as _, glue::BTN_LEFT as _, 1),
+            Some(Event::Key(KeyEvent {
+                key: Key::Button(Button::Left),
+                down: true
+            }))
+        ));
+
+        assert!(matches!(
+            Interceptor::translate(glue::EV_SYN as _, glue::SYN_REPORT as _, 0),
+            Some(Event::Sync(SyncEvent::All))
+        ));
+
+        assert!(Interceptor::translate(glue::EV_KEY as _, glue::BTN_LEFT as _, 2).is_none());
+
+        assert!(Interceptor::translate(glue::EV_REL as _, glue::REL_MAX as _, 1).is_none());
+    }
 }
